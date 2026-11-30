@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dev: `composer.lock` refreshed (`composer update --with-all-dependencies`); `composer audit` was reporting Symfony and Twig advisories against the locked dev dependencies. Not shipped (library locks are dev-only).
+
+- Docs: the baseline code inventory maps `Gate/Filesystem/UnreadableDirectory.php` (added after 1.15.0) to the new FR-GATE-FS-001; 86/86 `src/` artifacts mapped (REQ-SPECKIT-001, REQ-SPECKIT-003).
 - PHP 8.6: `composer.json` allows PHP below 8.7 (was below 8.6). CI adds a forward-compatibility workflow with a
   PHP 8.6 cell and a Symfony 8.2 cell (both stable, no allowed failures).
 - PHP 8.6: a test class constant named `NAMESPACE` is renamed (PHP 8.6 deprecates `namespace` as a class constant

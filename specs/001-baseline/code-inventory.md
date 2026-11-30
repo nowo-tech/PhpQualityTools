@@ -2,7 +2,7 @@
 
 **Baseline spec**: [`spec.md`](spec.md)  
 **Package**: `nowo-tech/php-quality-tools`  
-**Last audited**: 2026-11-27 (1.15.0; 85/85 re-verified)
+**Last audited**: 2026-11-30 (post-1.15.0 `main`; 86/86 re-verified, `Gate/Filesystem/UnreadableDirectory.php` added)
 
 This file proves that **every production source artifact** under `src/` is referenced by the baseline specification. PHPUnit tests under `tests/` and shipped config templates under `config/` are out of this inventory scope unless promoted in the spec.
 
@@ -179,6 +179,7 @@ Coverage resume is specified in [`specs/008-coverage-resume/spec.md`](../008-cov
 | `Testing/TwigPathsPassTestCase.php` | Contract test case of a bundle's `TwigPathsPass` | FR-TEST-HELP-001 |
 | `Testing/ConfigurationThreadStackTestCase.php` | Loads, builds and processes every configuration class with the FrankenPHP thread stack cap | FR-TEST-STACK-001 |
 | `Testing/ConfigurationThreadStack.php` | What the child process computes about a configuration class | FR-TEST-STACK-001 |
+| `Gate/Filesystem/UnreadableDirectory.php` | Names the first unreadable directory in a directory-walk error message (PHP 8.6 dropped the path from the iterator's message) | FR-GATE-FS-001 |
 
 ## Coverage summary
 
@@ -198,5 +199,5 @@ Coverage resume is specified in [`specs/008-coverage-resume/spec.md`](../008-cov
 | Test helpers and CI log tools (`src/Testing/`, `src/Gate/Junit/`, since 1.7.0) | 3 | 3 |
 | Test hygiene gates (`src/Gate/Coverage/`, `src/Gate/WallClock/`, since 1.11.0) | 3 | 3 |
 | Coverage tools and module-boundary layers (since 1.12.0) | 19 | 19 |
-| Demo-lock, translation and Twig gates, concurrency and worker test helpers (since 1.14.0) | 15 | 15 |
-| **Total `src/` artifacts** | **85** | **85** |
+| Demo-lock, translation and Twig gates, concurrency and worker test helpers (since 1.14.0; `Gate/Filesystem/` after 1.15.0) | 16 | 16 |
+| **Total `src/` artifacts** | **86** | **86** |
