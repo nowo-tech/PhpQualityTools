@@ -9,7 +9,7 @@ use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Process\Process;
 
 /**
- * bin/heavy-lock, bin/release-phase, bin/memory-guard, bin/check-changed-src-tested and the heavy.mk, quiet.mk and
+ * bin/heavy-lock, bin/release-phase, bin/memory-guard, bin/proc-kill, bin/check-changed-src-tested and the heavy.mk, quiet.mk and
  * release-phases.mk snippets, in temporary directories (lock and queue directories included: never the machine's).
  *
  * @author Héctor Franco Aceituno <hectorfranco@nowo.tech>
@@ -40,6 +40,7 @@ final class DevToolingScriptsTest extends TestCase
             'MAXLOAD' => false, 'POLL' => false, 'CI' => false, 'MAKEFLAGS' => false, 'MFLAGS' => false, 'MAKELEVEL' => false,
             'RELEASE_PHASE_DIR' => false, 'RELEASE_PHASE_TITLE' => false,
             'MEMGUARD' => false, 'MEMGUARD_MIN_MB' => false, 'MEMGUARD_INTERVAL' => false, 'MEMGUARD_MEMINFO' => false,
+            'MEMGUARD_PREFLIGHT' => false, 'MEMGUARD_PROC_KILL' => false, 'PROC_KILL_GRACE' => false,
             'COVERAGE_HINT_BASE' => false, 'BASE' => false, 'CHANGED_TESTS_SRC' => false, 'CHANGED_TESTS_DIRS' => false,
             'QUIET_JUNIT_CMD' => false, 'QUIET_JUNIT_DIRS' => false,
             'GIT_CEILING_DIRECTORIES' => \dirname($this->dir),
@@ -287,10 +288,129 @@ final class DevToolingScriptsTest extends TestCase
     {
         $process = $this->bin('memory-guard', ['--help']);
         self::assertSame(0, $process->getExitCode());
-        self::assertStringContainsString("Usage: memory-guard [--kill '<command>']", $process->getOutput());
+        self::assertStringContainsString("Usage: memory-guard [--kill-exec '<prefix>' --kill-match <pattern> | --kill '<command>']", $process->getOutput());
 
         file_put_contents($this->dir . '/meminfo', "MemAvailable: 1 kB\n");
         foreach ([[[], []], [['--kill'], []], [['--'], []], [['true'], ['MEMGUARD_MEMINFO' => $this->dir . '/meminfo', 'MEMGUARD_MIN_MB' => 'x']]] as [$args, $env]) {
+            $process = $this->bin('memory-guard', $args, $env);
+            self::assertSame(2, $process->getExitCode(), implode(' ', $args));
+            self::assertStringStartsWith('ERROR: ', $process->getErrorOutput());
+        }
+    }
+
+    public function testProcKillStopsMatchingProcessesThroughProcWithoutPkill(): void
+    {
+        $marker = 'pqt-target-' . bin2hex(random_bytes(4));
+        $path = $this->pathWithoutProcps();
+        self::assertNotSame(0, $this->exec(['sh', '-c', 'command -v pkill || command -v pgrep'], ['PATH' => $path])->getExitCode());
+
+        $plain = $this->target($marker);
+        $stubborn = $this->stubbornTarget($marker . '-hard');
+        [$plainPid, $stubbornPid] = [$plain->getPid(), $stubborn->getPid()];
+        $process = $this->bin('proc-kill', ['--grace', '1', $marker], ['PATH' => $path]);
+
+        self::assertSame(0, $process->getExitCode(), $process->getErrorOutput());
+        self::assertStringContainsString('proc-kill: TERM ' . $plainPid . ': ', $process->getErrorOutput());
+        self::assertStringContainsString('proc-kill: KILL ' . $stubbornPid . ' (still alive 1s after TERM)', $process->getErrorOutput());
+        self::assertStringContainsString('proc-kill: stopped ', $process->getErrorOutput());
+        $this->waitFor(static fn (): bool => !$plain->isRunning() && !$stubborn->isRunning());
+
+        // Nothing left to match: success, and said so.
+        $process = $this->bin('proc-kill', [$marker], ['PATH' => $path]);
+        self::assertSame([0, "proc-kill: no process matches {$marker}.\n"], [$process->getExitCode(), $process->getErrorOutput()]);
+    }
+
+    public function testProcKillFailsLoudlyWhenAProcessIsStillAlive(): void
+    {
+        $marker = 'pqt-target-' . bin2hex(random_bytes(4));
+        $stubborn = $this->stubbornTarget($marker);
+
+        try {
+            $process = $this->bin('proc-kill', ['--no-kill', '--grace=1', $marker], ['PATH' => $this->pathWithoutProcps()]);
+            self::assertSame(1, $process->getExitCode(), $process->getErrorOutput());
+            self::assertStringContainsString('proc-kill: ERROR: still alive after the kill: ' . $stubborn->getPid() . " (matching {$marker}).", $process->getErrorOutput());
+            self::assertTrue($stubborn->isRunning());
+        } finally {
+            $stubborn->stop(0);
+        }
+    }
+
+    public function testProcKillUsage(): void
+    {
+        $process = $this->bin('proc-kill', ['--help']);
+        self::assertSame(0, $process->getExitCode());
+        self::assertStringContainsString('Usage: proc-kill [--grace <seconds>] [--no-kill]', $process->getOutput());
+
+        foreach ([[], ['--'], [''], ['--grace'], ['--grace', 'x', 'a'], ['--bogus', 'a']] as $args) {
+            $process = $this->bin('proc-kill', $args);
+            self::assertSame(2, $process->getExitCode(), implode(' ', $args));
+            self::assertStringStartsWith('ERROR: ', $process->getErrorOutput());
+        }
+    }
+
+    public function testMemoryGuardKillMatchStopsTheTargetWithoutPkill(): void
+    {
+        $marker = 'pqt-target-' . bin2hex(random_bytes(4));
+        $target = $this->target($marker);
+        $pid = $target->getPid();
+        file_put_contents($this->dir . '/meminfo', "MemAvailable: 1048576 kB\n");
+        $env = ['MEMGUARD_MEMINFO' => $this->dir . '/meminfo', 'MEMGUARD_INTERVAL' => '1', 'PATH' => $this->pathWithoutProcps(), 'PROC_KILL_GRACE' => '1'];
+
+        // An empty --kill-exec runs proc-kill here; in a Makefile it is the container's exec prefix.
+        $process = $this->bin('memory-guard', ['--kill-exec', '', '--kill-match', $marker, '--', 'sleep', '30'], $env);
+
+        self::assertNotContains($process->getExitCode(), [0, 3], $process->getErrorOutput());
+        self::assertStringContainsString('[memory-guard]   proc-kill: TERM ' . $pid . ': ', $process->getErrorOutput());
+        self::assertStringNotContainsString('ERROR', $process->getErrorOutput());
+        $this->waitFor(static fn (): bool => !$target->isRunning());
+    }
+
+    public function testMemoryGuardFailsLoudlyWhenTheKillFails(): void
+    {
+        file_put_contents($this->dir . '/meminfo', "MemAvailable: 1048576 kB\n");
+        $env = ['MEMGUARD_MEMINFO' => $this->dir . '/meminfo', 'MEMGUARD_INTERVAL' => '1', 'PATH' => $this->pathWithoutProcps()];
+
+        // The old pattern in an image without procps: warned at start, reported and exit 3 when it runs.
+        $process = $this->bin('memory-guard', ['--kill', 'pkill -f paratest', '--', 'sleep', '30'], $env);
+        self::assertSame(3, $process->getExitCode(), $process->getErrorOutput());
+        $err = $process->getErrorOutput();
+        self::assertStringContainsString("[memory-guard] WARNING: 'pkill' was not found by 'this shell'", $err);
+        self::assertStringContainsString('[memory-guard] ERROR: the kill command exited 127: pkill -f paratest', $err);
+        self::assertStringContainsString('[memory-guard] HINT: no pkill (procps) there?', $err);
+        self::assertMatchesRegularExpression('/the suite was stopped \(exit \d+\) but the kill failed \(exit 127\): exiting 3\./', $err);
+
+        // A process still alive after proc-kill: its error is shown and the exit code is 3.
+        $marker = 'pqt-target-' . bin2hex(random_bytes(4));
+        $stubborn = $this->stubbornTarget($marker);
+
+        try {
+            $kill = 'sh ' . escapeshellarg(self::ROOT . '/bin/proc-kill') . ' --no-kill --grace 1 ' . $marker;
+            $process = $this->bin('memory-guard', ['--kill', $kill, '--', 'sleep', '30'], [...$env, 'MEMGUARD_PREFLIGHT' => '0']);
+            self::assertSame(3, $process->getExitCode(), $process->getErrorOutput());
+            self::assertStringContainsString('[memory-guard]   proc-kill: ERROR: still alive after the kill: ' . $stubborn->getPid(), $process->getErrorOutput());
+            self::assertStringContainsString('[memory-guard] ERROR: the kill command exited 1: ', $process->getErrorOutput());
+            self::assertStringNotContainsString('HINT', $process->getErrorOutput());
+        } finally {
+            $stubborn->stop(0);
+        }
+
+        // A prefix that finds pkill: no warning (an `env` prefix runs it on this machine).
+        $process = $this->bin('memory-guard', ['--kill', 'env pkill -f nothing-matches-' . $marker, 'true'], ['MEMGUARD_MEMINFO' => $this->dir . '/meminfo', 'MEMGUARD_MIN_MB' => '0', 'PATH' => $this->dir . '/withpkill:' . $this->pathWithoutProcps()]);
+        self::assertSame(0, $process->getExitCode(), $process->getErrorOutput());
+        self::assertStringNotContainsString('WARNING', $process->getErrorOutput());
+    }
+
+    public function testMemoryGuardKillOptionErrors(): void
+    {
+        foreach ([
+            [['--kill-exec', 'env', 'true'], []],
+            [['--kill-match', '', 'true'], []],
+            [['--kill-match=', 'true'], []],
+            [['--kill-match'], []],
+            [['--kill-exec'], []],
+            [['--kill', 'true', '--kill-match', 'x', 'true'], []],
+            [['--kill-exec=env', '--kill-match=x', 'true'], ['MEMGUARD_PROC_KILL' => $this->dir . '/none']],
+        ] as [$args, $env]) {
             $process = $this->bin('memory-guard', $args, $env);
             self::assertSame(2, $process->getExitCode(), implode(' ', $args));
             self::assertStringStartsWith('ERROR: ', $process->getErrorOutput());
@@ -453,6 +573,48 @@ final class DevToolingScriptsTest extends TestCase
     {
         $process = new Process($command, $cwd ?? $this->dir, [...$this->env, ...$env], null, 60.0);
         $process->start();
+
+        return $process;
+    }
+
+    /**
+     * A PATH with the tools the shell helpers use but no procps (pkill, pgrep, ps), like a slim PHP image; a
+     * `withpkill` directory next to it holds a fake pkill for the preflight check.
+     */
+    private function pathWithoutProcps(): string
+    {
+        $bin = $this->dir . '/noprocps';
+        if (!is_dir($bin)) {
+            mkdir($bin);
+            foreach (['sh', 'tr', 'sleep', 'awk', 'cut', 'sort', 'head', 'sed', 'cat', 'mktemp', 'dirname', 'rm', 'env'] as $tool) {
+                $found = trim($this->exec(['sh', '-c', 'command -v ' . $tool])->getOutput());
+                if (str_starts_with($found, '/')) {
+                    symlink($found, $bin . '/' . $tool);
+                }
+            }
+            mkdir($this->dir . '/withpkill');
+            file_put_contents($this->dir . '/withpkill/pkill', "#!/bin/sh\nexit 1\n");
+            chmod($this->dir . '/withpkill/pkill', 0o755);
+        }
+
+        return $bin;
+    }
+
+    /** A process whose command line contains $marker, started and visible in /proc. */
+    private function target(string $marker): Process
+    {
+        $process = $this->start([\PHP_BINARY, '-r', 'sleep(60);', '--', $marker]);
+        $this->waitFor(static fn (): bool => str_contains((string) @file_get_contents('/proc/' . $process->getPid() . '/cmdline'), $marker));
+
+        return $process;
+    }
+
+    /** A process ($0 = $marker) that ignores TERM: only KILL stops it. */
+    private function stubbornTarget(string $marker): Process
+    {
+        $ready = $this->dir . '/' . $marker . '.ready';
+        $process = $this->start(['sh', '-c', 'trap "" TERM; : > "$1"; while :; do sleep 1; done', $marker, $ready]);
+        $this->waitFor(static fn (): bool => is_file($ready));
 
         return $process;
     }

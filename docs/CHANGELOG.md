@@ -51,6 +51,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`bin/proc-kill`** (POSIX sh): a portable `pkill -f` for images without procps. Scans `/proc/<pid>/cmdline` for
+  literal patterns, sends TERM, KILL after `--grace` / `PROC_KILL_GRACE` seconds (default 5; `--no-kill`: TERM only),
+  then checks that nothing matching is left (zombies count as stopped) and exits `1` when something is. Its own shell
+  and ancestors are never matched. Runs inside a container piped over stdin (`sh -s -- <pattern> < bin/proc-kill`).
+- `memory-guard --kill-exec '<prefix>' --kill-match <pattern>` (repeatable): stops the suite's processes inside the
+  container with proc-kill over stdin (no procps, no vendor mount needed). Now the documented recommended form, e.g.
+  `--kill-exec 'docker compose exec -T php' --kill-match paratest`.
+
+### Fixed
+
+- `memory-guard`: a failing `--kill` command was silent. With an image without procps,
+  `--kill 'docker compose exec -T php pkill -f paratest'` exited 127, the suite failed, and ParaTest kept running in
+  the container (outside the heavy lock, sharing cache directories with later runs). The kill's output is now shown,
+  a non-zero kill exit is reported as an error with a hint, and memory-guard exits `3` (still non-zero; was the
+  suite's code). At start, a `--kill '<prefix> pkill …'` / `pgrep` whose prefix cannot find the tool prints a warning
+  (`MEMGUARD_PREFLIGHT=0` skips the check).
+- Docs and the `heavy.mk` / `test-coverage` recipes use `--kill-exec … --kill-match paratest`; the old `pkill` pattern
+  is documented as needing procps in the image.
+
 ### Changed
 
 - Dev: `composer.lock` refreshed (`composer update --with-all-dependencies`); `composer audit` was reporting Symfony and Twig advisories against the locked dev dependencies. Not shipped (library locks are dev-only).
