@@ -80,8 +80,11 @@ with the portable form (a `/proc` scan with TERM, KILL and a still-alive check; 
 $(MEMORY_GUARD) --kill-exec '$(DC) exec -T php' --kill-match paratest -- …
 ```
 
-Images without procps (no `pkill`: `php:*`, Debian-slim, …) silently left ParaTest running with the old form; memory-guard
-now warns about it at start. With plain `docker exec`, pass `-i` in the prefix so proc-kill reaches the container on stdin.
+Images without procps (no `pkill`: `php:*`, FrankenPHP, Debian-slim, …) silently left ParaTest running with the old
+form; memory-guard now warns about it at start. With plain `docker exec`, pass `-i` in the prefix so proc-kill reaches
+the container on stdin (otherwise memory-guard now fails with exit 3 and says so). `--kill-match` refuses patterns
+shorter than 4 characters or found in shell / PHP command lines (`php`, `sh`, …): use the test runner's name
+(`paratest`, `vendor/bin/phpunit`). Never use `--kill-exec host` on a shared machine.
 
 ## To 1.15.0
 

@@ -2,34 +2,46 @@
 # nowo-tech/php-quality-tools — proc-kill
 #
 # A portable `pkill -f`: stops every process whose command line contains a pattern by scanning /proc, so it works in
-# images without procps (no pkill / pgrep / ps), e.g. Debian-slim or Alpine PHP images. TERM first, KILL after a grace
-# period, then it checks that nothing matching is left and fails loudly when something is. POSIX sh plus `tr`.
+# images without procps (no pkill / pgrep / ps), e.g. Debian-slim or the official PHP / FrankenPHP images. TERM first,
+# KILL after a grace period, then it re-scans and fails loudly when something matching is left. POSIX sh plus `tr`.
 #
-# It is meant to run inside the container that runs the suite. It needs no file in the container: the script can be
-# piped over stdin, e.g. `docker compose exec -T php sh -s -- paratest < vendor/nowo-tech/php-quality-tools/bin/proc-kill`
-# (memory-guard --kill-exec does exactly that). Run with --help for the options.
+# It is meant to run inside the container that runs the suite, piped over stdin:
+#   docker compose exec -T php sh -s -- -- paratest < vendor/nowo-tech/php-quality-tools/bin/proc-kill
+# (memory-guard --kill-exec does exactly that). The last stderr line is always `proc-kill: done rc=<exit code>`, so a
+# caller can tell "ran" from "never ran" (e.g. stdin did not reach the container). Run with --help for the options.
 set -u
+
+trap 'echo "proc-kill: done rc=$?" >&2' EXIT
 
 usage() {
   cat <<'USAGE'
-Usage: proc-kill [--grace <seconds>] [--no-kill] [--] <pattern> [<pattern>...]
+Usage: proc-kill [--grace <seconds>] [--no-kill] [--force] [--check | --dry-run] [--] <pattern> [<pattern>...]
 
 Sends TERM to every process whose command line (arguments joined by spaces, as `pkill -f` sees it) contains one of
-the patterns (literal substrings, not regular expressions), waits up to --grace seconds, sends KILL to the survivors
-and checks that none is left. Zombies count as stopped. The script's own shell and its ancestors are never matched.
-Reads /proc only: no procps (pkill, pgrep, ps) needed.
+the patterns (literal substrings, not regular expressions), waits up to --grace seconds, sends KILL to the survivors,
+re-scans and checks that nothing matching is left. Zombies count as stopped. Never matched: PID 1 (the container's
+main process), this script's shell and its ancestors, and any process whose command line contains `proc-kill` or
+`memory-guard`. Reads /proc only: no procps (pkill, pgrep, ps) needed. A pattern starting with - goes after --.
 
 Options:
-  --grace <s>   seconds to wait after TERM before KILL (default: PROC_KILL_GRACE, else 5)
+  --grace <s>   seconds to wait after TERM before KILL (default: PROC_KILL_GRACE, else 5; at most 30)
   --no-kill     TERM only: never escalate to KILL (a process that ignores TERM is then reported as still alive)
+  --force       accept broad patterns (shorter than 4 characters, or part of a shell / PHP / init command line such
+                as `sh`, `php`, `/bin/sh -c`, `proc-kill`), which would stop the container's own processes
+  --check       only validate the options and patterns (exit 0 or 2); scans and stops nothing
+  --dry-run     list the processes that would be stopped (`proc-kill: match <pid>: <command line>`); stops nothing
 
+The last line on stderr is always `proc-kill: done rc=<exit code>`.
 Exit codes: 0 nothing matching is left (also when nothing matched); 1 a matching process is still alive after the
-kill (e.g. owned by another user) or /proc is not readable; 2 usage error.
+kill (e.g. owned by another user), /proc is not readable, or tr / sleep is missing; 2 usage error.
 USAGE
 }
 
 grace=${PROC_KILL_GRACE:-5}
 escalate=1
+force=0
+check=0
+dry=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -38,8 +50,11 @@ while [ "$#" -gt 0 ]; do
       grace=$2; shift 2 ;;
     --grace=*) grace=${1#*=}; shift ;;
     --no-kill) escalate=0; shift ;;
+    --force) force=1; shift ;;
+    --check) check=1; shift ;;
+    --dry-run) dry=1; shift ;;
     --) shift; break ;;
-    -*) echo "ERROR: unknown option $1 (see --help)." >&2; exit 2 ;;
+    -*) echo "ERROR: unknown option $1 (see --help; a pattern starting with - goes after --)." >&2; exit 2 ;;
     *) break ;;
   esac
 done
@@ -47,17 +62,39 @@ if [ "$#" -eq 0 ]; then
   echo "ERROR: expected <pattern> (see --help)." >&2
   exit 2
 fi
-for pattern in "$@"; do
-  [ -n "$pattern" ] || { echo "ERROR: an empty pattern would match every process." >&2; exit 2; }
-done
 case "$grace" in
   ''|*[!0-9]*) echo "ERROR: --grace must be a non-negative integer." >&2; exit 2 ;;
 esac
+if [ "$grace" -gt 30 ]; then
+  echo "proc-kill: note: --grace $grace capped at 30 s." >&2
+  grace=30
+fi
+
+# Text of command lines every container has: a pattern found in it would stop the container's own shell, PHP server
+# or init (PID 1 is skipped anyway, but not its siblings).
+generic=' /bin/sh -c /bin/sh -s -- -- /bin/bash -c /bin/dash /bin/ash /usr/bin/env /usr/local/bin/php /usr/local/sbin/php-fpm /usr/bin/php-fpm frankenphp run --config /etc/caddy/Caddyfile docker-php-entrypoint tail -f /dev/null sleep infinity proc-kill memory-guard '
+for pattern in "$@"; do
+  [ -n "$pattern" ] || { echo "ERROR: an empty pattern would match every process." >&2; exit 2; }
+  [ "$force" = 1 ] && continue
+  if [ "${#pattern}" -lt 4 ]; then
+    echo "ERROR: pattern '$pattern' is shorter than 4 characters and would match too much (--force accepts it)." >&2
+    exit 2
+  fi
+  case "$generic" in
+    *"$pattern"*)
+      echo "ERROR: pattern '$pattern' is part of shell / PHP / init command lines and would stop the container's own processes (--force accepts it)." >&2
+      exit 2 ;;
+  esac
+done
+[ "$check" = 1 ] && exit 0
 
 if [ ! -r /proc/self/stat ]; then
   echo "proc-kill: ERROR: /proc is not readable here; cannot look for $*." >&2
   exit 1
 fi
+for tool in tr sleep; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "proc-kill: ERROR: '$tool' is missing here." >&2; exit 1; }
+done
 
 # The parent pid of $1 in $ppid (0 when unknown), without a fork.
 parent_of() {
@@ -82,8 +119,26 @@ alive() {
   return 0
 }
 
-# This shell and its ancestors (e.g. `sh -c '... paratest'` wrappers) are never targets.
-skip=" $$ "
+# Whether process $1 is alive, not excluded, and its command line (left in $cmd) contains a pattern. Re-read on every
+# call, so a pid reused by an unrelated process between TERM and KILL is not signalled.
+matching() {
+  case "$skip" in *" $1 "*) return 1 ;; esac
+  cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1
+  case "$cmd" in
+    ''|*proc-kill*|*memory-guard*) return 1 ;;   # kernel threads, exited processes, other guards and kills
+  esac
+  _pid=$1
+  shift
+  for pattern in "$@"; do
+    case "$cmd" in
+      *"$pattern"*) alive "$_pid"; return ;;
+    esac
+  done
+  return 1
+}
+
+# PID 1, this shell and its ancestors (e.g. `sh -c '... paratest'` wrappers) are never targets.
+skip=" 1 $$ "
 pid=$$
 while [ "$pid" -gt 1 ]; do
   parent_of "$pid"
@@ -92,67 +147,77 @@ while [ "$pid" -gt 1 ]; do
   pid=$ppid
 done
 
-targets=''
-for dir in /proc/[0-9]*; do
-  pid=${dir#/proc/}
-  case "$skip" in *" $pid "*) continue ;; esac
-  cmd=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null) || continue
-  [ -n "$cmd" ] || continue   # kernel threads, exited processes
-  for pattern in "$@"; do
-    case "$cmd" in
-      *"$pattern"*)
-        alive "$pid" && targets="$targets $pid" && echo "proc-kill: TERM $pid: $cmd" >&2
-        break ;;
-    esac
+# Every matching pid in $found, announced on stderr with the verb $1.
+scan() {
+  verb=$1
+  shift
+  found=''
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    if matching "$pid" "$@"; then
+      found="$found $pid"
+      echo "proc-kill: $verb $pid: $cmd" >&2
+    fi
   done
-done
+}
 
+# The pids of the list $1 that are still alive and still match, in $left.
+survivors() {
+  list=$1
+  shift
+  left=''
+  for pid in $list; do
+    matching "$pid" "$@" && left="$left $pid"
+  done
+}
+
+if [ "$dry" = 1 ]; then
+  scan match "$@"
+  exit 0
+fi
+
+scan TERM "$@"
+targets=$found
 if [ -z "$targets" ]; then
   echo "proc-kill: no process matches $*." >&2
   exit 0
 fi
 
-failed=0
 # shellcheck disable=SC2086 # the pid list is split on purpose
-kill -TERM $targets 2>/dev/null || failed=1
-
-# Survivors of $targets in $left.
-survivors() {
-  left=''
-  for pid in $targets; do
-    alive "$pid" && left="$left $pid"
-  done
-}
+kill -TERM $targets 2>/dev/null
 
 waited=0
-survivors
+survivors "$targets" "$@"
 while [ -n "$left" ] && [ "$waited" -lt "$grace" ]; do
   sleep 1
   waited=$((waited + 1))
-  survivors
+  survivors "$targets" "$@"
 done
 
-if [ -n "$left" ] && [ "$escalate" = 1 ]; then
-  echo "proc-kill: KILL$left (still alive ${waited}s after TERM)" >&2
-  # shellcheck disable=SC2086
-  kill -KILL $left 2>/dev/null || failed=1
-  waited=0
-  survivors
-  while [ -n "$left" ] && [ "$waited" -lt 3 ]; do
+if [ "$escalate" = 1 ]; then
+  # KILL the survivors of TERM, then re-scan (bounded) for matches that appeared meanwhile, e.g. a respawned worker.
+  round=0
+  while [ "$round" -lt 4 ]; do
+    if [ -z "$left" ]; then
+      scan re-scan "$@"
+      left=$found
+      [ -n "$left" ] || break
+      targets="$targets$left"
+    fi
+    echo "proc-kill: KILL$left (still alive ${waited}s after TERM)" >&2
+    # shellcheck disable=SC2086
+    kill -KILL $left 2>/dev/null
     sleep 1
     waited=$((waited + 1))
-    survivors
+    round=$((round + 1))
+    survivors "$left" "$@"
   done
 fi
 
-if [ -n "$left" ]; then
-  echo "proc-kill: ERROR: still alive after the kill:$left (matching $*)." >&2
+scan still-alive "$@"
+if [ -n "$found" ]; then
+  echo "proc-kill: ERROR: still alive after the kill:$found (matching $*)." >&2
   exit 1
-fi
-if [ "$failed" = 1 ]; then
-  # Every target is gone, but a signal failed (a process exited in between, or a permission error on one that then
-  # exited anyway): nothing matching is left, which is what counts.
-  echo "proc-kill: note: a signal could not be delivered, but no matching process is left." >&2
 fi
 echo "proc-kill: stopped$targets." >&2
 exit 0

@@ -54,12 +54,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`bin/proc-kill`** (POSIX sh): a portable `pkill -f` for images without procps. Scans `/proc/<pid>/cmdline` for
-  literal patterns, sends TERM, KILL after `--grace` / `PROC_KILL_GRACE` seconds (default 5; `--no-kill`: TERM only),
-  then checks that nothing matching is left (zombies count as stopped) and exits `1` when something is. Its own shell
-  and ancestors are never matched. Runs inside a container piped over stdin (`sh -s -- <pattern> < bin/proc-kill`).
+  literal patterns, sends TERM, KILL after `--grace` / `PROC_KILL_GRACE` seconds (default 5, capped at 30;
+  `--no-kill`: TERM only; each command line re-read before KILL), re-scans up to three times, and exits `1` when
+  something matching is left (zombies count as stopped). Never matches PID 1, its own shell and ancestors, or any
+  `proc-kill` / `memory-guard` process; refuses patterns shorter than 4 characters or found in shell / PHP / init
+  command lines unless `--force`; `--check` validates only, `--dry-run` lists matches. Always ends with
+  `proc-kill: done rc=N` on stderr; exits `1` without `tr` / `sleep`. Runs inside a container piped over stdin
+  (`sh -s -- -- <pattern> < bin/proc-kill`).
 - `memory-guard --kill-exec '<prefix>' --kill-match <pattern>` (repeatable): stops the suite's processes inside the
   container with proc-kill over stdin (no procps, no vendor mount needed). Now the documented recommended form, e.g.
-  `--kill-exec 'docker compose exec -T php' --kill-match paratest`.
+  `--kill-exec 'docker compose exec -T php' --kill-match paratest`. Patterns are validated before the suite starts; a
+  missing `proc-kill: done` line (stdin never reached the container, e.g. `docker exec` without `-i`) is a failure;
+  `--kill-exec host` (warned) runs it on this machine, an empty prefix is refused. `MEMGUARD_KILL_TIMEOUT` (90 s)
+  bounds the kill command with `timeout`.
 
 ### Fixed
 
@@ -68,7 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the container (outside the heavy lock, sharing cache directories with later runs). The kill's output is now shown,
   a non-zero kill exit is reported as an error with a hint, and memory-guard exits `3` (still non-zero; was the
   suite's code). At start, a `--kill '<prefix> pkill …'` / `pgrep` whose prefix cannot find the tool prints a warning
-  (`MEMGUARD_PREFLIGHT=0` skips the check).
+  (`MEMGUARD_PREFLIGHT=0` skips the check; only none / `env` / `docker exec` / `docker compose … exec` prefixes are
+  run, under `timeout`). pkill's exit 1 ("no process matched") counts as success.
 - Docs and the `heavy.mk` / `test-coverage` recipes use `--kill-exec … --kill-match paratest`; the old `pkill` pattern
   is documented as needing procps in the image.
 

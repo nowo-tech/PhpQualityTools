@@ -35,11 +35,22 @@ As a maintainer, a kill that did not work is an error, not silence.
 2. **Given** a process still alive after the kill (`proc-kill --no-kill` on a TERM-ignoring process), **Then** proc-kill exits 1 with `ERROR: still alive after the kill: <pid>` and memory-guard exits 3.
 3. **Given** a prefix that finds pkill, **Then** no warning (`MEMGUARD_PREFLIGHT=0` skips the check).
 
+### User Story 3 — Safe by default (Priority: P1) — audit ZGX
+
+**Acceptance Scenarios**:
+
+1. **Given** `php`, `sh`, `.`, `proc-kill`, `/bin/sh -c`, **Then** proc-kill (and memory-guard, before the suite starts) exits 2; `--force` accepts them. PID 1 and `memory-guard` / `proc-kill` processes are never matched.
+2. **Given** a prefix that drops stdin (like `docker exec` without `-i`), **Then** no `proc-kill: done` line, memory-guard exits 3 with the `-i` hint.
+3. **Given** `--kill-match -pqt-…` (leading dash), **Then** it is a pattern, not an option.
+4. **Given** an empty `--kill-exec`, **Then** exit 2; `host` warns. The preflight never runs prefixes other than none / `env` / `docker exec` / `docker compose … exec`, and is bounded by `timeout`.
+5. **Given** a respawning target, **Then** the bounded re-scans end in exit 1; a hung kill is bounded by `MEMGUARD_KILL_TIMEOUT`; pkill exit 1 is "nothing matched".
+
 ## Requirements
 
 - **FR-MG-KILL-001**: `bin/proc-kill` is POSIX sh plus `tr`, reads only `/proc`, matches literal substrings of the space-joined command line, TERM → grace (`--grace` / `PROC_KILL_GRACE`, default 5) → KILL (unless `--no-kill`) → still-alive check; exit 0 / 1 / 2.
 - **FR-MG-KILL-002**: `memory-guard --kill-exec <prefix> --kill-match <pattern>` (repeatable) pipes proc-kill over stdin; `--kill` and `--kill-match` are exclusive; `--kill-exec` without `--kill-match` is a usage error (2).
 - **FR-MG-KILL-003**: a non-zero kill exit is printed with the kill output and makes memory-guard exit 3; a `<prefix> pkill|pgrep` kill whose prefix cannot find the tool prints a start-up warning.
+- **FR-MG-KILL-005**: proc-kill never matches PID 1, its ancestors or other guards/kills; refuses broad patterns without `--force`; always prints `proc-kill: done rc=N`; caps the grace at 30 s; re-scans after KILL (bounded).
 - **FR-MG-KILL-004**: no BC break: `--kill '<command>'` keeps working; only a failing kill changes the (already non-zero) exit code to 3.
 
 ## Success Criteria

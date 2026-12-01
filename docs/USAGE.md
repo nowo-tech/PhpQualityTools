@@ -1244,46 +1244,66 @@ memory-guard --kill-exec 'docker compose exec -T php' --kill-match paratest -- \
     docker compose exec -T php vendor/bin/paratest --processes=2 --max-batch-size=5
 ```
 
-`--kill-exec` is the command prefix that runs a program in the container and `--kill-match` a literal substring of
-the command lines to stop (repeatable; like `pkill -f`, but not a regular expression). memory-guard runs
-`<prefix> sh -s -- <pattern>...` with [`proc-kill`](#proc-kill) on stdin, so the script needs no vendor mount in the
-container; stdin must reach the container (`docker compose exec` passes it, `docker exec` needs `-i`). An empty
-`--kill-exec ''` runs proc-kill on the machine memory-guard runs on.
+- `--kill-exec` is the command prefix that runs a program **in the container**. stdin must reach it:
+  `docker compose exec` passes it, plain `docker exec` needs `-i` (`docker exec -i <container>`). Without stdin,
+  proc-kill never runs; memory-guard notices (no `proc-kill: done rc=N` line) and fails with a hint.
+- `--kill-match` is a literal substring of the command lines to stop (repeatable; like `pkill -f`, but not a regular
+  expression; a leading `-` is fine). Broad patterns are refused before the suite starts: shorter than 4 characters,
+  or part of a shell / PHP / init command line (`php`, `sh`, `/bin/sh -c`, `frankenphp`, `proc-kill`, …).
+- memory-guard runs `<prefix> sh -s -- -- <pattern>...` with [`proc-kill`](#proc-kill) on stdin (no vendor mount
+  needed in the container), bounded by `timeout` (`MEMGUARD_KILL_TIMEOUT`, default 90 s) when available.
+- `--kill-exec host` runs proc-kill on the machine memory-guard runs on and prints a warning: it scans **every process
+  on the machine**. **Never use it (or a host-wide `pkill`) on a shared machine**: it would stop other projects'
+  suites. An empty `--kill-exec` is refused.
 
 `--kill '<command>'` runs any command through `sh -c`. The pre-1.16 pattern `--kill 'docker compose exec -T php pkill
--f paratest'` **needs procps in the image**: Debian-slim, the official `php:*` images and many others have no `pkill`,
-and the kill then failed silently and left ParaTest running in the container, outside any heavy lock. Never use a
-host-wide `pkill` on a shared machine: it would stop other projects' suites too.
+-f paratest'` **needs procps in the image**: Debian-slim, the official `php:*` / FrankenPHP images and many others
+have no `pkill`, and the kill then failed silently and left ParaTest running in the container, outside any heavy lock.
+pkill's exit `1` means "no process matched" and is treated as success.
 
-Failures are loud (since 1.16.0): at start, a `--kill` command of the form `<prefix> pkill …` / `<prefix> pgrep …`
-is checked with `<prefix> sh -c 'command -v pkill'` and a warning is printed when the tool is missing
-(`MEMGUARD_PREFLIGHT=0` skips the check). When the kill runs, its output is shown on stderr; a non-zero exit (e.g.
-`127`, no pkill; `1`, a process still alive after proc-kill) is reported as an error with a hint, and memory-guard
-exits `3` instead of the suite's code. `PROC_KILL_GRACE` (default 5) is the TERM-to-KILL wait of `--kill-match`;
-`MEMGUARD_PROC_KILL` points at another proc-kill script.
+Failures are loud (since 1.16.0):
+
+- At start, a `--kill` command of the form `<prefix> pkill …` / `<prefix> pgrep …` is checked with
+  `<prefix> sh -c 'command -v pkill'` (under `timeout`) and a warning is printed when the tool is missing. Only a
+  prefix that is cheap and side-effect free is checked: none, `env …`, `docker exec …`, `docker compose … exec …`;
+  never `… run …`, `ssh`, `sudo` or anything else. `MEMGUARD_PREFLIGHT=0` skips the check.
+- When the kill runs, its output is shown on stderr. A non-zero exit (e.g. `127`, no pkill; `1`, a process still
+  alive after proc-kill), a missing `proc-kill: done` line or a timeout is reported as an error with a hint, and
+  memory-guard exits `3` instead of the suite's code.
+
+`PROC_KILL_GRACE` (default 5, at most 30) is the TERM-to-KILL wait of `--kill-match`; `MEMGUARD_PROC_KILL` points at
+another proc-kill script.
 
 Exit codes: the suite's (non-zero when it was stopped), `3` when the suite was stopped but the kill failed (processes
-may still run inside the container), `2` on a usage error.
+may still run inside the container), `2` on a usage error (including a refused pattern).
 
 ### `proc-kill`
 
 ```text
-proc-kill [--grace <seconds>] [--no-kill] [--] <pattern> [<pattern>...]
+proc-kill [--grace <seconds>] [--no-kill] [--force] [--check | --dry-run] [--] <pattern> [<pattern>...]
 ```
 
 A portable `pkill -f` for images without procps (since 1.16.0): scans `/proc/<pid>/cmdline`, sends TERM to every
 process whose command line contains one of the patterns (literal substrings), waits up to `--grace` seconds
-(`PROC_KILL_GRACE`, default 5), sends KILL to the survivors and checks that none is left. Zombies count as stopped (a
-container whose PID 1 does not reap keeps them); the script's own shell and its ancestors are never matched. POSIX
-sh plus `tr`; meant to run **inside the container**, e.g. piped over stdin:
+(`PROC_KILL_GRACE`, default 5, capped at 30), sends KILL to the survivors (re-reading each command line first, so a
+reused pid is not hit), re-scans up to three times for matches that appeared meanwhile, and fails when anything
+matching is left. Zombies count as stopped (a container whose PID 1 does not reap keeps them).
+
+Never matched: **PID 1** (the container's main process), the script's own shell and its ancestors, and any process
+whose command line contains `proc-kill` or `memory-guard` (another guard's kill). Patterns shorter than 4 characters
+or found in common shell / PHP / init command lines are refused unless `--force`. POSIX sh plus `tr` and `sleep`
+(exit `1` when one is missing); meant to run **inside the container**, e.g. piped over stdin (the first `--` is
+taken by `sh -s`, the second ends proc-kill's options):
 
 ```bash
-docker compose exec -T php sh -s -- paratest < vendor/nowo-tech/php-quality-tools/bin/proc-kill
+docker compose exec -T php sh -s -- -- paratest < vendor/nowo-tech/php-quality-tools/bin/proc-kill
 ```
 
-`--no-kill` sends TERM only. Exit codes: `0` nothing matching is left (also when nothing matched; it says so on
-stderr), `1` a matching process is still alive after the kill (e.g. owned by another user) or `/proc` is unreadable,
-`2` usage error.
+`--no-kill` sends TERM only, `--check` validates the options and patterns only, `--dry-run` lists the matches
+(`proc-kill: match <pid>: <command line>`) without signalling. The last stderr line is always
+`proc-kill: done rc=<exit code>`. Exit codes: `0` nothing matching is left (also when nothing matched; it says so),
+`1` a matching process is still alive after the kill (e.g. owned by another user), `/proc` is unreadable or `tr` /
+`sleep` is missing, `2` usage error or refused pattern.
 
 ### `release-phase`
 
@@ -1589,7 +1609,9 @@ checked with PHPUnit 13.4 / php-code-coverage 14.5).
 ### Makefile snippets: `heavy.mk`, `quiet.mk`, `release-phases.mk`
 
 Every name is a variable (`?=`); `QUALITY_TOOLS_BIN` defaults to `vendor/nowo-tech/php-quality-tools/bin` and
-`QUALITY_PHP_EXEC` (empty: on the host) prefixes the PHP commands, e.g. `docker compose exec -T php`.
+`QUALITY_PHP_EXEC` (empty: on the host) prefixes the PHP commands, e.g. `docker compose exec -T php`. The
+`test-coverage` recipe below passes it to `--kill-exec`, which refuses an empty value: on a shared machine, never
+replace it with `--kill-exec host` (a host-wide scan stops other projects' suites too).
 
 ```make
 QUALITY_PHP_EXEC := docker compose exec -T php

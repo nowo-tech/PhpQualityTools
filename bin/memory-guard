@@ -16,26 +16,29 @@ suite itself.
 
 Stopping the processes inside a container (recommended: needs no procps in the image):
   --kill-exec '<prefix>'   the command that runs a program in the container, e.g. 'docker compose exec -T php'
-                           (stdin must reach it: `docker exec` needs -i, `docker compose exec` passes it by default);
-                           empty: on this machine
-  --kill-match <pattern>   stop every process whose command line contains <pattern> (literal, like `pkill -f`); can be
-                           repeated. Runs `<prefix> sh -s -- <pattern>...` with proc-kill on stdin: a /proc scan,
-                           TERM, KILL after PROC_KILL_GRACE seconds (default 5), and a check that nothing is left.
+                           (stdin must reach it: `docker exec` needs -i, `docker compose exec` passes it by default).
+                           `host` runs on this machine and scans every process on it: never on a shared machine.
+  --kill-match <pattern>   stop every process whose command line contains <pattern> (literal, like `pkill -f`; at
+                           least 4 characters, not part of a shell / PHP command line); can be repeated. Runs
+                           `<prefix> sh -s -- -- <pattern>...` with proc-kill on stdin: a /proc scan, TERM, KILL after
+                           PROC_KILL_GRACE seconds (default 5), a re-scan, and `proc-kill: done rc=N` as the last line.
 Or any command:
   --kill '<command>'       run through `sh -c`, e.g. "docker compose exec -T php pkill -f paratest" (needs procps
-                           in the image; the form above does not)
+                           in the image; the form above does not). pkill's exit 1 ("nothing matched") is a success.
 
-A kill that fails (non-zero exit: pkill missing, a process still alive after proc-kill, ...) is reported on stderr with
-its output, and memory-guard then exits 3 instead of the suite's code.
+A kill that fails (non-zero exit, proc-kill's last line missing — stdin never reached it —, a timeout) is reported on
+stderr with its output, and memory-guard then exits 3 instead of the suite's code.
 
 Environment:
-  MEMGUARD            0: run the suite unguarded (also without a readable meminfo file, e.g. macOS)
-  MEMGUARD_MIN_MB     minimum MemAvailable in MB (default: 4096)
-  MEMGUARD_INTERVAL   seconds between samples (default: 20)
-  MEMGUARD_MEMINFO    meminfo file (default: /proc/meminfo)
-  MEMGUARD_PREFLIGHT  0: skip the start-up check that the pkill / pgrep of a --kill command exists (default: 1)
-  MEMGUARD_PROC_KILL  proc-kill script for --kill-match (default: proc-kill next to memory-guard)
-  PROC_KILL_GRACE     seconds between TERM and KILL with --kill-match (default: 5)
+  MEMGUARD               0: run the suite unguarded (also without a readable meminfo file, e.g. macOS)
+  MEMGUARD_MIN_MB        minimum MemAvailable in MB (default: 4096)
+  MEMGUARD_INTERVAL      seconds between samples (default: 20)
+  MEMGUARD_MEMINFO       meminfo file (default: /proc/meminfo)
+  MEMGUARD_PREFLIGHT     0: skip the start-up check that the pkill / pgrep of a --kill command exists (default: 1;
+                         only for a `docker exec`, `docker compose … exec` or `env` prefix, or none)
+  MEMGUARD_KILL_TIMEOUT  seconds the kill command may take, with `timeout` (default: 90)
+  MEMGUARD_PROC_KILL     proc-kill script for --kill-match (default: proc-kill next to memory-guard)
+  PROC_KILL_GRACE        seconds between TERM and KILL with --kill-match (default: 5, at most 30)
 
 Exit codes: the exit code of the suite (non-zero when it was stopped); 3 when the suite was stopped but the kill
 failed (processes may still run inside the container); 2 on a usage error.
@@ -78,10 +81,23 @@ if [ "$#" -eq 0 ]; then
 fi
 if [ -n "$matches" ]; then
   [ -z "$kill_cmd" ] || { echo "ERROR: use either --kill or --kill-match, not both." >&2; exit 2; }
+  [ "$has_exec" = 1 ] || { echo "ERROR: --kill-match needs --kill-exec '<container exec prefix>' (or host)." >&2; exit 2; }
+  case "$kill_exec" in
+    '') echo "ERROR: --kill-exec is empty; give the container exec prefix, or 'host' to scan this machine." >&2; exit 2 ;;
+    host)
+      kill_exec=''
+      echo "[memory-guard] WARNING: --kill-exec host scans every process on this machine: on a shared machine it can stop other projects' suites. Prefer the container exec prefix." >&2 ;;
+  esac
   proc_kill=${MEMGUARD_PROC_KILL:-$(dirname "$0")/proc-kill}
   [ -r "$proc_kill" ] || { echo "ERROR: proc-kill not found at $proc_kill (set MEMGUARD_PROC_KILL)." >&2; exit 2; }
-  # proc-kill goes over stdin, so the container needs only sh and /proc (no vendor mount, no procps).
-  kill_cmd="$kill_exec sh -s --$matches < $(quote "$proc_kill")"
+  # The patterns are checked here, before the suite starts, not when memory runs out.
+  if ! check=$(sh -c "sh $(quote "$proc_kill") --check --$matches" 2>&1); then
+    printf '%s\n' "$check" | grep -v '^proc-kill: done rc=' >&2
+    exit 2
+  fi
+  # proc-kill goes over stdin, so the container needs only sh and /proc (no vendor mount, no procps). sh -s takes the
+  # first --, proc-kill the second: a pattern starting with - stays a pattern.
+  kill_cmd="$kill_exec sh -s -- --$matches < $(quote "$proc_kill")"
 elif [ "$has_exec" = 1 ]; then
   echo "ERROR: --kill-exec needs at least one --kill-match." >&2
   exit 2
@@ -94,12 +110,16 @@ fi
 
 min_mb=${MEMGUARD_MIN_MB:-4096}
 interval=${MEMGUARD_INTERVAL:-20}
-case "$min_mb$interval" in
-  *[!0-9]*) echo "ERROR: MEMGUARD_MIN_MB and MEMGUARD_INTERVAL must be non-negative integers." >&2; exit 2 ;;
+kill_timeout=${MEMGUARD_KILL_TIMEOUT:-90}
+case "$min_mb$interval$kill_timeout" in
+  *[!0-9]*) echo "ERROR: MEMGUARD_MIN_MB, MEMGUARD_INTERVAL and MEMGUARD_KILL_TIMEOUT must be non-negative integers." >&2; exit 2 ;;
 esac
+bounded=''
+command -v timeout >/dev/null 2>&1 && bounded="timeout $kill_timeout"
 
 # Preflight (a warning only): a `--kill '<prefix> pkill …'` (or pgrep) whose prefix cannot find the tool fails exactly
-# when it matters — e.g. a PHP image without procps — and leaves the suite's processes running in the container.
+# when it matters — e.g. a PHP image without procps — and leaves the suite's processes running in the container. Only
+# for prefixes that are cheap and side-effect free to run: none, `env`, `docker exec`, `docker compose … exec`.
 if [ -n "$kill_cmd" ] && [ -z "$matches" ] && [ "${MEMGUARD_PREFLIGHT:-1}" != "0" ]; then
   tool=''
   case " $kill_cmd " in
@@ -114,11 +134,15 @@ if [ -n "$kill_cmd" ] && [ -z "$matches" ] && [ "${MEMGUARD_PREFLIGHT:-1}" != "0
     esac
     case "$prefix" in
       *[\'\"\;\&\|\<\>\`\$\(]*) tool='' ;;            # not a plain command prefix: no guess
+      *" run "*|*" run") tool='' ;;                   # would start a container
+      ''|env|"env "*|"docker exec "*) ;;
+      "docker compose "*" exec "*|"docker-compose "*" exec "*) ;;
+      *) tool='' ;;                                    # ssh, sudo, …: not run on every start
     esac
   fi
-  if [ -n "$tool" ] && ! sh -c "$prefix sh -c 'command -v $tool'" >/dev/null 2>&1 </dev/null; then
+  if [ -n "$tool" ] && ! sh -c "${bounded:+$bounded }$prefix sh -c 'command -v $tool'" >/dev/null 2>&1 </dev/null; then
     echo "[memory-guard] WARNING: '$tool' was not found by '${prefix:-this shell}': the --kill command would fail and leave the" >&2
-    echo "[memory-guard] suite's processes running. Use --kill-exec '$prefix' --kill-match <pattern> (needs no procps)." >&2
+    echo "[memory-guard] suite's processes running. Use --kill-exec '${prefix:-host}' --kill-match <pattern> (needs no procps)." >&2
   fi
 fi
 
@@ -138,16 +162,38 @@ suite=$!
       echo "[memory-guard] MemAvailable ${avail} MB < ${min_mb} MB: stopping the suite." >&2
       echo stopping > "$status_file"
       if [ -n "$kill_cmd" ]; then
-        out=$(sh -c "$kill_cmd" 2>&1 </dev/null)
+        started=$(date +%s 2>/dev/null || echo 0)
+        if [ -n "$bounded" ]; then
+          out=$($bounded sh -c "$kill_cmd" 2>&1 </dev/null)
+        else
+          out=$(sh -c "$kill_cmd" 2>&1 </dev/null)
+        fi
         krc=$?
+        took=$(( $(date +%s 2>/dev/null || echo 0) - started ))
         [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/[memory-guard]   /' >&2
-        if [ "$krc" -ne 0 ]; then
+        hint=''
+        # GNU timeout exits 124, BusyBox's with the signal (143 / 137).
+        if [ -n "$bounded" ] && [ "$krc" -ne 0 ] && [ "$took" -ge "$kill_timeout" ]; then
+          hint="the kill command did not finish within ${kill_timeout}s (MEMGUARD_KILL_TIMEOUT)."
+        elif [ -n "$matches" ] && [ "$krc" -eq 0 ]; then
+          case "$out" in
+            *"proc-kill: done rc="*) ;;
+            *) krc=nosentinel
+               hint="proc-kill never ran (no 'proc-kill: done' line): stdin did not reach the container. \`docker exec\` needs -i in --kill-exec." ;;
+          esac
+        elif [ -z "$matches" ] && [ "$krc" -eq 1 ]; then
+          case " $kill_cmd " in
+            *" pkill "*) echo "[memory-guard] note: pkill exited 1: no process matched (nothing to stop)." >&2; krc=0 ;;
+          esac
+        fi
+        if [ "$krc" != 0 ]; then
           echo "$krc" > "$status_file"
-          echo "[memory-guard] ERROR: the kill command exited $krc: $kill_cmd" >&2
+          echo "[memory-guard] ERROR: the kill command failed ($krc): $kill_cmd" >&2
           case "$krc:$out" in
             127:*|*pkill*not*found*|*pgrep*not*found*|*"executable file not found"*)
-              echo "[memory-guard] HINT: no pkill (procps) there? Use --kill-exec '<exec prefix>' --kill-match <pattern>." >&2 ;;
+              hint="no pkill (procps) there? Use --kill-exec '<exec prefix>' --kill-match <pattern>." ;;
           esac
+          [ -n "$hint" ] && echo "[memory-guard] HINT: $hint" >&2
           echo "[memory-guard] The suite's processes may still be running (e.g. inside the container): stop them by hand." >&2
         fi
       fi
@@ -170,7 +216,7 @@ krc=$(cat "$status_file" 2>/dev/null)
 case "$krc" in
   ''|stopping) ;;
   *)
-    echo "[memory-guard] ERROR: the suite was stopped (exit $rc) but the kill failed (exit $krc): exiting 3." >&2
+    echo "[memory-guard] ERROR: the suite was stopped (exit $rc) but the kill failed ($krc): exiting 3." >&2
     exit 3 ;;
 esac
 exit "$rc"
