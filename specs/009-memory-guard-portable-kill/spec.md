@@ -50,7 +50,7 @@ As a maintainer, a kill that did not work is an error, not silence.
 - **FR-MG-KILL-001**: `bin/proc-kill` is POSIX sh plus `tr`, reads only `/proc`, matches literal substrings of the space-joined command line, TERM → grace (`--grace` / `PROC_KILL_GRACE`, default 5) → KILL (unless `--no-kill`) → still-alive check; exit 0 / 1 / 2.
 - **FR-MG-KILL-002**: `memory-guard --kill-exec <prefix> --kill-match <pattern>` (repeatable) pipes proc-kill over stdin; `--kill` and `--kill-match` are exclusive; `--kill-exec` without `--kill-match` is a usage error (2).
 - **FR-MG-KILL-003**: a non-zero kill exit is printed with the kill output and makes memory-guard exit 3; a `<prefix> pkill|pgrep` kill whose prefix cannot find the tool prints a start-up warning.
-- **FR-MG-KILL-005**: proc-kill never matches PID 1, its ancestors or other guards/kills; refuses broad patterns without `--force`; always prints `proc-kill: done rc=N`; caps the grace at 30 s; re-scans after KILL (bounded).
+- **FR-MG-KILL-005**: proc-kill never matches PID 1, its ancestors or other guards/kills (by argv: argv[0]/argv[1] named memory-guard / proc-kill, or `sh -s -- -- …`; never by substring); refuses broad patterns without `--force`; always prints `proc-kill: done rc=N`; caps the grace at 30 s; re-scans after KILL (bounded).
 - **FR-MG-KILL-004**: no BC break: `--kill '<command>'` keeps working; only a failing kill changes the (already non-zero) exit code to 3.
 
 ## Success Criteria

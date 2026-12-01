@@ -362,12 +362,24 @@ final class DevToolingScriptsTest extends TestCase
     public function testProcKillNeverMatchesPidOneOtherGuardsOrItself(): void
     {
         $marker = 'pqt-target-' . bin2hex(random_bytes(4));
-        $guard = $this->start(['sh', '-c', ': > "$1.ready"; sleep 30', 'memory-guard-' . $marker, $this->dir . '/' . $marker]);
+        // Another guard (argv[1] named memory-guard) and another guard's stdin-form kill are spared.
+        file_put_contents($this->dir . '/memory-guard', ": > \"\$2\"\nsleep 30\n:\n");
+        $guard = $this->start(['sh', $this->dir . '/memory-guard', $marker, $this->dir . '/' . $marker . '.ready']);
+        $stdinKill = new Process(['sh', '-s', '--', '--', $marker], $this->dir, $this->env, "sleep 30\n:\n", 60.0);
+        $stdinKill->start();
+        // A real suite whose path merely contains "memory-guard" is a target.
+        $suite = $this->target('/app/memory-guard-demo/vendor/bin/paratest-' . $marker);
 
         try {
-            $this->waitFor(fn (): bool => is_file($this->dir . '/' . $marker . '.ready'));
+            $this->waitFor(fn (): bool => is_file($this->dir . '/' . $marker . '.ready') && str_contains((string) @file_get_contents('/proc/' . $stdinKill->getPid() . '/cmdline'), $marker));
             $process = $this->bin('proc-kill', ['--dry-run', $marker]);
-            self::assertSame("proc-kill: done rc=0\n", $process->getErrorOutput());
+            self::assertSame('proc-kill: match ' . $suite->getPid() . ': ' . \PHP_BINARY . " -r sleep(60); -- /app/memory-guard-demo/vendor/bin/paratest-{$marker} \nproc-kill: done rc=0\n", $process->getErrorOutput());
+            self::assertSame([true, true], [$guard->isRunning(), $stdinKill->isRunning()]);
+
+            $process = $this->bin('proc-kill', ['--grace', '1', $marker]);
+            self::assertSame(0, $process->getExitCode(), $process->getErrorOutput());
+            $this->waitFor(static fn (): bool => !$suite->isRunning());
+            self::assertSame([true, true], [$guard->isRunning(), $stdinKill->isRunning()]);
 
             // PID 1's whole command line, accepted with --force: listed nowhere (dry run, nothing is signalled).
             $init = trim(str_replace("\0", ' ', (string) @file_get_contents('/proc/1/cmdline')));
@@ -378,6 +390,8 @@ final class DevToolingScriptsTest extends TestCase
             }
         } finally {
             $guard->stop(0);
+            $stdinKill->stop(0);
+            $suite->stop(0);
         }
     }
 

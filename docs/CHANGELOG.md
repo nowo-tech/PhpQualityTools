@@ -57,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literal patterns, sends TERM, KILL after `--grace` / `PROC_KILL_GRACE` seconds (default 5, capped at 30;
   `--no-kill`: TERM only; each command line re-read before KILL), re-scans up to three times, and exits `1` when
   something matching is left (zombies count as stopped). Never matches PID 1, its own shell and ancestors, or any
-  `proc-kill` / `memory-guard` process; refuses patterns shorter than 4 characters or found in shell / PHP / init
+  other guard or kill by argv (argv[0]/argv[1] named `memory-guard` / `proc-kill`, or a stdin-form
+  `sh -s -- -- …` kill; a suite path merely containing those words is still a target); refuses patterns shorter than 4 characters or found in shell / PHP / init
   command lines unless `--force`; `--check` validates only, `--dry-run` lists matches. Always ends with
   `proc-kill: done rc=N` on stderr; exits `1` without `tr` / `sleep`. Runs inside a container piped over stdin
   (`sh -s -- -- <pattern> < bin/proc-kill`).

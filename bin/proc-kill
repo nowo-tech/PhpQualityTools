@@ -20,8 +20,8 @@ Usage: proc-kill [--grace <seconds>] [--no-kill] [--force] [--check | --dry-run]
 Sends TERM to every process whose command line (arguments joined by spaces, as `pkill -f` sees it) contains one of
 the patterns (literal substrings, not regular expressions), waits up to --grace seconds, sends KILL to the survivors,
 re-scans and checks that nothing matching is left. Zombies count as stopped. Never matched: PID 1 (the container's
-main process), this script's shell and its ancestors, and any process whose command line contains `proc-kill` or
-`memory-guard`. Reads /proc only: no procps (pkill, pgrep, ps) needed. A pattern starting with - goes after --.
+main process), this script's shell and its ancestors, and other guards and kills: a process whose argv[0] or argv[1]
+is named `memory-guard` or `proc-kill`, or a stdin-form kill `sh -s -- -- <pattern>...`. Reads /proc only: no procps (pkill, pgrep, ps) needed. A pattern starting with - goes after --.
 
 Options:
   --grace <s>   seconds to wait after TERM before KILL (default: PROC_KILL_GRACE, else 5; at most 30)
@@ -119,14 +119,32 @@ alive() {
   return 0
 }
 
+# Whether the command line $1 is another guard or kill (by argv structure, not by substring, so a suite whose path
+# merely contains "memory-guard" is still a target): argv[0] or argv[1] named memory-guard / proc-kill, or the stdin
+# form `sh -s -- -- <pattern>...` that memory-guard --kill-match runs.
+guard_or_kill() {
+  case "$1" in
+    "sh -s -- -- "*|*"/sh -s -- -- "*) return 0 ;;
+  esac
+  set -f
+  # shellcheck disable=SC2086 # split into argv words on purpose
+  set -- $1
+  set +f
+  for arg in "${1:-}" "${2:-}"; do
+    case "${arg##*/}" in
+      memory-guard|proc-kill) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 # Whether process $1 is alive, not excluded, and its command line (left in $cmd) contains a pattern. Re-read on every
 # call, so a pid reused by an unrelated process between TERM and KILL is not signalled.
 matching() {
   case "$skip" in *" $1 "*) return 1 ;; esac
-  cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1
-  case "$cmd" in
-    ''|*proc-kill*|*memory-guard*) return 1 ;;   # kernel threads, exited processes, other guards and kills
-  esac
+  cmd=$({ tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null) || return 1
+  [ -n "$cmd" ] || return 1                       # kernel threads, exited processes
+  guard_or_kill "$cmd" && return 1
   _pid=$1
   shift
   for pattern in "$@"; do

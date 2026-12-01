@@ -1251,7 +1251,8 @@ memory-guard --kill-exec 'docker compose exec -T php' --kill-match paratest -- \
   expression; a leading `-` is fine). Broad patterns are refused before the suite starts: shorter than 4 characters,
   or part of a shell / PHP / init command line (`php`, `sh`, `/bin/sh -c`, `frankenphp`, `proc-kill`, …).
 - memory-guard runs `<prefix> sh -s -- -- <pattern>...` with [`proc-kill`](#proc-kill) on stdin (no vendor mount
-  needed in the container), bounded by `timeout` (`MEMGUARD_KILL_TIMEOUT`, default 90 s) when available.
+  needed in the container), started with `exec` and bounded by `timeout` (`MEMGUARD_KILL_TIMEOUT`, default 90 s)
+  when available, so the timeout ends the exec prefix itself; the prefix must be a single command.
 - `--kill-exec host` runs proc-kill on the machine memory-guard runs on and prints a warning: it scans **every process
   on the machine**. **Never use it (or a host-wide `pkill`) on a shared machine**: it would stop other projects'
   suites. An empty `--kill-exec` is refused.
@@ -1290,7 +1291,8 @@ reused pid is not hit), re-scans up to three times for matches that appeared mea
 matching is left. Zombies count as stopped (a container whose PID 1 does not reap keeps them).
 
 Never matched: **PID 1** (the container's main process), the script's own shell and its ancestors, and any process
-whose command line contains `proc-kill` or `memory-guard` (another guard's kill). Patterns shorter than 4 characters
+that is another guard or kill by its argv: argv[0] or argv[1] named `memory-guard` / `proc-kill`, or a stdin-form
+kill `sh -s -- -- <pattern>...` (a suite whose path merely contains those words is still a target). Patterns shorter than 4 characters
 or found in common shell / PHP / init command lines are refused unless `--force`. POSIX sh plus `tr` and `sleep`
 (exit `1` when one is missing); meant to run **inside the container**, e.g. piped over stdin (the first `--` is
 taken by `sh -s`, the second ends proc-kill's options):

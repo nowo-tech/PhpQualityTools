@@ -24,7 +24,8 @@ Stopping the processes inside a container (recommended: needs no procps in the i
                            PROC_KILL_GRACE seconds (default 5), a re-scan, and `proc-kill: done rc=N` as the last line.
 Or any command:
   --kill '<command>'       run through `sh -c`, e.g. "docker compose exec -T php pkill -f paratest" (needs procps
-                           in the image; the form above does not). pkill's exit 1 ("nothing matched") is a success.
+                           in the image; the form above does not); a single command (or `exec …`), so the timeout
+                           ends it. pkill's exit 1 ("nothing matched") is a success.
 
 A kill that fails (non-zero exit, proc-kill's last line missing — stdin never reached it —, a timeout) is reported on
 stderr with its output, and memory-guard then exits 3 instead of the suite's code.
@@ -97,7 +98,8 @@ if [ -n "$matches" ]; then
   fi
   # proc-kill goes over stdin, so the container needs only sh and /proc (no vendor mount, no procps). sh -s takes the
   # first --, proc-kill the second: a pattern starting with - stays a pattern.
-  kill_cmd="$kill_exec sh -s -- --$matches < $(quote "$proc_kill")"
+  # exec: the prefix (or sh) replaces the sh -c, so `timeout` signals the command itself.
+  kill_cmd="exec $kill_exec sh -s -- --$matches < $(quote "$proc_kill")"
 elif [ "$has_exec" = 1 ]; then
   echo "ERROR: --kill-exec needs at least one --kill-match." >&2
   exit 2
