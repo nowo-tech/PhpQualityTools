@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.16.0](#to-1160)
 - [To 1.15.0](#to-1150)
 - [To 1.14.0](#to-1140)
   - [Differences from the copies](#differences-from-the-copies)
@@ -64,6 +65,14 @@
 - [Related Documentation](#related-documentation)
 
 ## Unreleased
+
+## To 1.16.0
+
+From **1.15.0**:
+
+```bash
+composer update nowo-tech/php-quality-tools
+```
 
 Minor release, nothing breaks. `memory-guard` now exits `3` (instead of the suite's non-zero code) when the suite was
 stopped and the `--kill` command failed, and prints the kill's output and errors on stderr.

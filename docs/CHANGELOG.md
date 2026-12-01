@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Table of contents
 
 - [[Unreleased]](#unreleased)
+- [[1.16.0] - 2026-12-01](#1160---2026-12-01)
 - [[1.15.0] - 2026-11-23](#1150---2026-11-23)
 - [[1.14.0] - 2026-11-21](#1140---2026-11-21)
 - [[1.13.0] - 2026-11-15](#1130---2026-11-15)
@@ -51,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-01
+
 ### Added
 
 - **`bin/proc-kill`** (POSIX sh): a portable `pkill -f` for images without procps. Scans `/proc/<pid>/cmdline` for
@@ -92,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name).
 - PHP 8.6: the Twig, wall-clock and coverage-annotation gates name the unreadable directory again. PHP 8.6 dropped
   the path from the directory iterator's error, so the first unreadable directory under the scanned paths is appended.
+
+[1.16.0]: https://github.com/nowo-tech/PhpQualityTools/releases/tag/v1.16.0
 
 ## [1.15.0] - 2026-11-23
 
@@ -274,7 +279,7 @@ and spec [`specs/007-module-boundary-layers`](https://github.com/nowo-tech/PhpQu
   ones without adding them (`--allow-grow` adds them). The write is atomic (temporary file + rename), only inside the
   project root and never through a symbolic link.
 
-[Unreleased]: https://github.com/nowo-tech/PhpQualityTools/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/nowo-tech/PhpQualityTools/compare/v1.16.0...HEAD
 
 [1.12.0]: https://github.com/nowo-tech/PhpQualityTools/releases/tag/v1.12.0
 
