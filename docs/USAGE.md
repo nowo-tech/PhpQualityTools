@@ -37,6 +37,7 @@
 - [Developer tooling for long gates (since 1.9.0)](#developer-tooling-for-long-gates-since-190)
   - [`heavy-lock`](#heavy-lock)
   - [`memory-guard`](#memory-guard)
+  - [`proc-kill`](#proc-kill)
   - [`release-phase`](#release-phase)
   - [`check-changed-src-tested`](#check-changed-src-tested)
   - [`coverage-gaps`](#coverage-gaps)
@@ -1225,16 +1226,86 @@ Exit codes: `0`; `run` exits with the command's code; `1` acquire failed (or no 
 ### `memory-guard`
 
 ```text
-memory-guard [--kill '<command>'] [--] <suite command> [<args>...]
+memory-guard [--kill-exec '<prefix>' --kill-match <pattern> | --kill '<command>'] [--] <suite command> [<args>...]
 ```
 
 Runs the suite and every `MEMGUARD_INTERVAL` seconds (default 20) logs the load average, `MemAvailable` and the three
 largest PHP / ParaTest / Playwright / Chromium / Node processes to stderr. When `MemAvailable` drops below
-`MEMGUARD_MIN_MB` (default 4096) it runs the `--kill` command (e.g. `docker compose exec -T php pkill -f paratest`, to
-stop the workers inside the project's own container; never a host-wide `pkill` on a shared machine, it would stop other
-projects' suites too) and stops the suite, which then fails cleanly instead of taking the container
-runtime down. `MEMGUARD=0`, or a host without `/proc/meminfo` (`MEMGUARD_MEMINFO`), runs the suite unguarded.
-Exit codes: the suite's (non-zero when it was stopped), `2` on a usage error.
+`MEMGUARD_MIN_MB` (default 4096) it stops the suite's processes inside the project's own container, then the suite,
+which then fails cleanly instead of taking the container runtime down. `MEMGUARD=0`, or a host without
+`/proc/meminfo` (`MEMGUARD_MEMINFO`), runs the suite unguarded.
+
+Stopping the host-side `docker compose exec` of the suite does **not** stop the processes it started in the
+container, so the kill must run there. The recommended form (since 1.16.0) needs nothing but `sh` and `/proc` in the
+image:
+
+```bash
+memory-guard --kill-exec 'docker compose exec -T php' --kill-match paratest -- \
+    docker compose exec -T php vendor/bin/paratest --processes=2 --max-batch-size=5
+```
+
+- `--kill-exec` is the command prefix that runs a program **in the container**. stdin must reach it:
+  `docker compose exec` passes it, plain `docker exec` needs `-i` (`docker exec -i <container>`). Without stdin,
+  proc-kill never runs; memory-guard notices (no `proc-kill: done rc=N` line) and fails with a hint.
+- `--kill-match` is a literal substring of the command lines to stop (repeatable; like `pkill -f`, but not a regular
+  expression; a leading `-` is fine). Broad patterns are refused before the suite starts: shorter than 4 characters,
+  or part of a shell / PHP / init command line (`php`, `sh`, `/bin/sh -c`, `frankenphp`, `proc-kill`, …).
+- memory-guard runs `<prefix> sh -s -- -- <pattern>...` with [`proc-kill`](#proc-kill) on stdin (no vendor mount
+  needed in the container), started with `exec` and bounded by `timeout` (`MEMGUARD_KILL_TIMEOUT`, default 90 s)
+  when available, so the timeout ends the exec prefix itself; the prefix must be a single command.
+- `--kill-exec host` runs proc-kill on the machine memory-guard runs on and prints a warning: it scans **every process
+  on the machine**. **Never use it (or a host-wide `pkill`) on a shared machine**: it would stop other projects'
+  suites. An empty `--kill-exec` is refused.
+
+`--kill '<command>'` runs any command through `sh -c`. The pre-1.16 pattern `--kill 'docker compose exec -T php pkill
+-f paratest'` **needs procps in the image**: Debian-slim, the official `php:*` / FrankenPHP images and many others
+have no `pkill`, and the kill then failed silently and left ParaTest running in the container, outside any heavy lock.
+pkill's exit `1` means "no process matched" and is treated as success.
+
+Failures are loud (since 1.16.0):
+
+- At start, a `--kill` command of the form `<prefix> pkill …` / `<prefix> pgrep …` is checked with
+  `<prefix> sh -c 'command -v pkill'` (under `timeout`) and a warning is printed when the tool is missing. Only a
+  prefix that is cheap and side-effect free is checked: none, `env …`, `docker exec …`, `docker compose … exec …`;
+  never `… run …`, `ssh`, `sudo` or anything else. `MEMGUARD_PREFLIGHT=0` skips the check.
+- When the kill runs, its output is shown on stderr. A non-zero exit (e.g. `127`, no pkill; `1`, a process still
+  alive after proc-kill), a missing `proc-kill: done` line or a timeout is reported as an error with a hint, and
+  memory-guard exits `3` instead of the suite's code.
+
+`PROC_KILL_GRACE` (default 5, at most 30) is the TERM-to-KILL wait of `--kill-match`; `MEMGUARD_PROC_KILL` points at
+another proc-kill script.
+
+Exit codes: the suite's (non-zero when it was stopped), `3` when the suite was stopped but the kill failed (processes
+may still run inside the container), `2` on a usage error (including a refused pattern).
+
+### `proc-kill`
+
+```text
+proc-kill [--grace <seconds>] [--no-kill] [--force] [--check | --dry-run] [--] <pattern> [<pattern>...]
+```
+
+A portable `pkill -f` for images without procps (since 1.16.0): scans `/proc/<pid>/cmdline`, sends TERM to every
+process whose command line contains one of the patterns (literal substrings), waits up to `--grace` seconds
+(`PROC_KILL_GRACE`, default 5, capped at 30), sends KILL to the survivors (re-reading each command line first, so a
+reused pid is not hit), re-scans up to three times for matches that appeared meanwhile, and fails when anything
+matching is left. Zombies count as stopped (a container whose PID 1 does not reap keeps them).
+
+Never matched: **PID 1** (the container's main process), the script's own shell and its ancestors, and any process
+that is another guard or kill by its argv: argv[0] or argv[1] named `memory-guard` / `proc-kill`, or a stdin-form
+kill `sh -s -- -- <pattern>...` (a suite whose path merely contains those words is still a target). Patterns shorter than 4 characters
+or found in common shell / PHP / init command lines are refused unless `--force`. POSIX sh plus `tr` and `sleep`
+(exit `1` when one is missing); meant to run **inside the container**, e.g. piped over stdin (the first `--` is
+taken by `sh -s`, the second ends proc-kill's options):
+
+```bash
+docker compose exec -T php sh -s -- -- paratest < vendor/nowo-tech/php-quality-tools/bin/proc-kill
+```
+
+`--no-kill` sends TERM only, `--check` validates the options and patterns only, `--dry-run` lists the matches
+(`proc-kill: match <pid>: <command line>`) without signalling. The last stderr line is always
+`proc-kill: done rc=<exit code>`. Exit codes: `0` nothing matching is left (also when nothing matched; it says so),
+`1` a matching process is still alive after the kill (e.g. owned by another user), `/proc` is unreadable or `tr` /
+`sleep` is missing, `2` usage error or refused pattern.
 
 ### `release-phase`
 
@@ -1540,7 +1611,9 @@ checked with PHPUnit 13.4 / php-code-coverage 14.5).
 ### Makefile snippets: `heavy.mk`, `quiet.mk`, `release-phases.mk`
 
 Every name is a variable (`?=`); `QUALITY_TOOLS_BIN` defaults to `vendor/nowo-tech/php-quality-tools/bin` and
-`QUALITY_PHP_EXEC` (empty: on the host) prefixes the PHP commands, e.g. `docker compose exec -T php`.
+`QUALITY_PHP_EXEC` (empty: on the host) prefixes the PHP commands, e.g. `docker compose exec -T php`. The
+`test-coverage` recipe below passes it to `--kill-exec`, which refuses an empty value: on a shared machine, never
+replace it with `--kill-exec host` (a host-wide scan stops other projects' suites too).
 
 ```make
 QUALITY_PHP_EXEC := docker compose exec -T php
@@ -1556,7 +1629,7 @@ RELEASE_PHASE_FLAGS_quick := -k -j2 --output-sync=target
 release-check: release-phases
 
 test-coverage:
-	$(MEMORY_GUARD) --kill '$(QUALITY_PHP_EXEC) pkill -f paratest' -- \
+	$(MEMORY_GUARD) --kill-exec '$(QUALITY_PHP_EXEC)' --kill-match paratest -- \
 		$(QUALITY_PHP_EXEC) vendor/bin/paratest --processes=$(HEAVY_PROCESSES) --max-batch-size=5 \
 		--coverage-clover var/coverage/clover.xml --log-junit var/coverage/junit.xml
 	$(QUALITY_PHP_EXEC) vendor/bin/check-coverage-threshold var/coverage/clover.xml 100 || { $(MAKE) coverage-gaps; exit 1; }

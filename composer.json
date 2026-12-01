@@ -109,6 +109,7 @@
         "bin/install-git-hooks",
         "bin/junit-failures",
         "bin/memory-guard",
+        "bin/proc-kill",
         "bin/quiet-run",
         "bin/release-phase",
         "bin/slowest-tests",
